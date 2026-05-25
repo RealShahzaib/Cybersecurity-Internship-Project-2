@@ -1,20 +1,76 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import cookieParser from 'cookie-parser';
+import csrf from 'csurf';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
 // ==========================================
-// MIDDLEWARE CONFIGURATION
+// ADVANCED SECURITY HEADERS & CSP (Week 4)
 // ==========================================
-app.use(cors());
-app.use(express.json()); // CRITICAL: Fixes empty bodies (req.body) on PUT/POST requests
+// Enforces HTTPS (HSTS) and blocks malicious script injections (CSP)
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      objectSrc: ["'none'"],
+      upgradeInsecureRequests: [], // Automatically upgrades HTTP requests to HTTPS
+    },
+  },
+  hsts: {
+    maxAge: 31536000, // Enforces HTTPS for 1 year
+    includeSubDomains: true,
+    preload: true
+  }
+}));
+
+// ==========================================
+// STRICT CORS CONFIGURATION (Week 4)
+// ==========================================
+// Restricts cross-origin resource sharing to your designated frontend domain
+app.use(cors({
+  origin: ['http://localhost:3000', 'http://localhost:5173', 'https://your-deployed-frontend.com'],
+  credentials: true // Crucial to allow secure cookies to be transmitted
+}));
+
+// ==========================================
+// RATE LIMITING PROTECTION (Week 4)
+// ==========================================
+// Mitigates brute-force/denial-of-service attempts by limiting requests per IP
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15-minute evaluation window
+  max: 100, // Caps each distinct client IP at 100 calls per window
+  message: { error: 'Too many requests originating from this client network. Please halt for 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/tasks', apiLimiter); // Protects your main resource routing block
+
+// Essential Core Parsers
+app.use(express.json()); // Fixes empty bodies (req.body) on PUT/POST requests
+app.use(cookieParser()); // Mandated parser layer to safely read cookie keys for CSRF
+
+// ==========================================
+// CSRF PROTECTION MIDDLEWARE (Week 5)
+// ==========================================
+// Challenges state-changing methods (POST/PUT/DELETE) with an anti-forgery token check
+const csrfProtection = csrf({ cookie: { httpOnly: true, secure: process.env.NODE_ENV === 'production' } });
+app.use(csrfProtection);
+
+// Explicit safe route allowing your frontend to request the current valid token value
+app.get('/api/csrf-token', (req: Request, res: Response) => {
+  res.json({ csrfToken: req.csrfToken() });
+});
 
 // ==========================================
 // MONGODB DATABASE CONFIGURATION
 // ==========================================
-// Replace 'taskflow_db' with your actual database name if different
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/taskflow_db';
 
 mongoose.connect(MONGO_URI)
@@ -82,13 +138,13 @@ app.post('/tasks', async (req: Request, res: Response) => {
   }
 });
 
-// 3. UPDATE AN EXISTING TASK (The missing piece solving your error!)
+// 3. UPDATE AN EXISTING TASK
 app.put('/tasks/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { title, description, status, priority, dueDate, category } = req.body;
 
-    // Finds document by _id, pushes update payload, validates changes, returns new document
+    // Safe Mongoose-level Parameterization (Defends against query injection strings)
     const updatedTask = await Task.findByIdAndUpdate(
       id,
       { title, description, status, priority, dueDate, category },
@@ -124,8 +180,19 @@ app.delete('/tasks/:id', async (req: Request, res: Response) => {
 });
 
 // ==========================================
+// REJECTION WRAPPER (Global Error Framework)
+// ==========================================
+// Intercepts and sanitizes CSRF check failures seamlessly without crashing the process
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  if (err.code === 'EBADCSRFTOKEN') {
+    return res.status(403).json({ error: 'Security structural integrity compromised: Invalid CSRF Token verification.' });
+  }
+  next(err);
+});
+
+// ==========================================
 // START PIPELINE SERVER
 // ==========================================
 app.listen(PORT, () => {
-  console.log(`🌐 TaskFlow API engine online at http://localhost:${PORT}`);
+  console.log(`🌐 TaskFlow API engine online securely at http://localhost:${PORT}`);
 });
